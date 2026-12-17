@@ -38,6 +38,7 @@ jobs:
       build_base: ${{ steps.decide.outputs.build_base }}
       build_dask: ${{ steps.decide.outputs.build_dask }}
       matrix: ${{ steps.decide.outputs.matrix }}
+      merge_matrix: ${{ steps.decide.outputs.merge_matrix }}
     steps:
     - name: Check out code
       uses: actions/checkout@v4
@@ -111,10 +112,26 @@ jobs:
           {"image_dir":"coffea-dask","distro":"almalinux9-eaf","base":"almalinux:9","python":"3.13","yaml":"environment-eaf.yaml","nodak":"0","flavour":"coffea-dak","legacy":"coffea-dask"}
         ]'
 
+        # Each calver image is built once per architecture, natively: amd64 on
+        # ubuntu-latest, arm64 on GitHub's ARM runner (free for public repos)
+        # instead of under QEMU emulation. On a push, merge-calver joins the
+        # two per-arch digests into the multi-arch tags. coffea-0.7 is
+        # amd64-only (fastjet has no arm64 wheels for its pinned stack).
+        amd64='{"arch":"amd64","runner":"ubuntu-latest"}'
+        arm64='{"arch":"arm64","runner":"ubuntu-24.04-arm"}'
+        base_matrix=$(jq -c --argjson a "${amd64}" '[.[] | . + $a]' <<< "${base_matrix}")
+        dask_variants=$(jq -c '.' <<< "${dask_matrix}")
+        dask_matrix=$(jq -c --argjson a "${amd64}" --argjson b "${arm64}" '[.[] | (. + $a), (. + $b)]' <<< "${dask_matrix}")
+
         matrix="[]"
+        merge_matrix="[]"
         [ "${build_base}" == "true" ] && matrix=$(jq -c --argjson a "${matrix}" --argjson b "${base_matrix}" -n '$a + $b')
-        [ "${build_dask}" == "true" ] && matrix=$(jq -c --argjson a "${matrix}" --argjson b "${dask_matrix}" -n '$a + $b')
+        if [ "${build_dask}" == "true" ]; then
+          matrix=$(jq -c --argjson a "${matrix}" --argjson b "${dask_matrix}" -n '$a + $b')
+          merge_matrix="${dask_variants}"
+        fi
         echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
+        echo "merge_matrix=${merge_matrix}" >> "$GITHUB_OUTPUT"
 
   matrix-build:
     needs: changes
@@ -123,8 +140,8 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJson(needs.changes.outputs.matrix) }}
-    name: ${{ matrix.flavour }}-${{ matrix.distro }}-py${{ matrix.python }}
-    runs-on: ubuntu-latest
+    name: ${{ matrix.flavour }}-${{ matrix.distro }}-py${{ matrix.python }}-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
@@ -141,15 +158,14 @@ jobs:
         android: true
         dotnet: true
         haskell: true
-        large-packages: true
+        # apt-removing the large packages took ~2-3 min of every job for a few
+        # GB; the "Disk usage" step below shows the headroom without it.
+        large-packages: false
         docker-images: true
         swap-storage: true
 
     - name: Check out code
       uses: actions/checkout@v4
-
-    - name: Set up QEMU
-      uses: docker/setup-qemu-action@v3
 
     - name: Set up Docker Buildx
       uses: docker/setup-docker-action@v4
@@ -205,62 +221,7 @@ jobs:
         registry: docker.io
         harbor_project: ${{ env.HARBOR_PROJECT }}
         push_legacy_aliases: ${{ env.push_legacy_aliases }}
-      run: |
-        name="coffeateam/${flavour}-${distro}"
-        image="${registry}/${name}"                        # docker.io/coffeateam/...  (Docker Hub, unchanged)
-        osgimage="hub.opensciencegrid.org/${harbor_project}/${flavour}-${distro}"
-
-        # Pre-rename names, published as aliases of the same digest while
-        # push_legacy_aliases is true. No old name is reused for a different
-        # flavour, so an existing pull keeps resolving to identical contents.
-        legacy_image=""
-        legacy_osgimage=""
-        if [ "${push_legacy_aliases}" == "true" ] && [ -n "${legacy_flavour}" ]; then
-          legacy_name="coffeateam/${legacy_flavour}-${distro}"
-          legacy_image="${registry}/${legacy_name}"
-          legacy_osgimage="hub.opensciencegrid.org/${harbor_project}/${legacy_flavour}-${distro}"
-        fi
-
-        if [ "${stable}" == "true" ]; then
-          if [ "${image_dir}" == 'coffea-base' ]; then
-            version_tag="${releasev0}-py${python}"
-          else
-            version_tag="${release}-py${python}"
-          fi
-          suffixes="${version_tag} latest-py${python}"
-          if [ "${python}" == "${python_latest}" ] || [ "${python}" == "${python_latestv0}" ]; then
-            suffixes="latest ${suffixes}"
-          fi
-        elif [ "${ref_branch}" == "refs/heads/main" ]; then
-          version_tag="head-py${python}"
-          suffixes="${version_tag}"
-          if [ "${python}" == "${python_latest}" ] || [ "${python}" == "${python_latestv0}" ]; then
-            suffixes="head ${suffixes}"
-          fi
-        else
-          version_tag="dev-py${python}"
-          suffixes="${version_tag}"
-          if [ "${python}" == "${python_latest}" ] || [ "${python}" == "${python_latestv0}" ]; then
-            suffixes="dev ${suffixes}"
-          fi
-        fi
-
-        tag="${image}:${version_tag}"    # the single tag the test steps run against
-
-        tags=""
-        osgtags=""
-        for s in ${suffixes}; do
-          tags="${tags}${tags:+,}${image}:${s}"
-          osgtags="${osgtags}${osgtags:+,}${osgimage}:${s}"
-          if [ -n "${legacy_image}" ]; then
-            tags="${tags},${legacy_image}:${s}"
-            osgtags="${osgtags},${legacy_osgimage}:${s}"
-          fi
-        done
-
-        echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-        echo "tags=${tags}" >> "$GITHUB_OUTPUT"
-        echo "osgtags=${osgtags}" >> "$GITHUB_OUTPUT"
+      run: .github/scripts/image-tags.sh
 
     - name: Build coffea-0.7
       if: ${{ matrix.image_dir == 'coffea-base' }}
@@ -289,6 +250,10 @@ jobs:
           NODAK=${{ matrix.nodak }}
           python=${{ matrix.python }}
           release=${{ env.release }}
+
+    - name: Disk usage
+      if: ${{ always() }}
+      run: df -h / /mnt 2>/dev/null || df -h /
 
     - name: Test Conda environement
       env:
@@ -340,18 +305,18 @@ jobs:
         docker run --rm -v ${{ github.workspace }}:/tmp/workspace ${tag} \
         sh -c "pip install -U pytest && cd tmp/workspace && pytest -m calver -rs"
 
-    # platforms covers both amd64 and arm64; push covers both Docker
-    # Hub/GHCR and Harbor tags in a single multi-arch manifest so neither
-    # registry ends up amd64-only. (A separate `docker tag`/`docker push`
-    # of a locally loaded image -- the old approach for Harbor -- can only
-    # ever carry the single native arch that `docker load` produces.)
-    - name: Build and push calver
-      if: ${{ matrix.image_dir != 'coffea-base' }}
+    # On a push, publish this architecture's image by digest only (no tags)
+    # under every name it is published as; merge-calver then points the tags
+    # at a multi-arch index of the amd64 and arm64 digests. This reuses the
+    # "Build calver" layers above, so it rebuilds nothing. Pull requests stop
+    # after the tests: both architectures were built and tested natively.
+    - name: Push calver by digest
+      id: push
+      if: ${{ matrix.image_dir != 'coffea-base' && github.event_name == 'push' }}
       uses: docker/build-push-action@v6
       with:
-        platforms: linux/amd64,linux/arm64
-        push: ${{ github.event_name == 'push' }}
-        tags: ${{ steps.tags.outputs.tags }},${{ steps.tags.outputs.osgtags }}
+        platforms: linux/${{ matrix.arch }}
+        outputs: type=image,"name=${{ steps.tags.outputs.repos }}",push-by-digest=true,name-canonical=true,push=true
         context: ${{ matrix.image_dir }}
         file: ${{ matrix.image_dir }}/Dockerfile
         build-args: |
@@ -360,6 +325,23 @@ jobs:
           NODAK=${{ matrix.nodak }}
           python=${{ matrix.python }}
           release=${{ env.release }}
+
+    - name: Export digest
+      if: ${{ steps.push.outcome == 'success' }}
+      env:
+        digest: ${{ steps.push.outputs.digest }}
+      run: |
+        mkdir -p /tmp/digests
+        touch "/tmp/digests/${digest#sha256:}"
+
+    - name: Upload digest
+      if: ${{ steps.push.outcome == 'success' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: digests-${{ matrix.flavour }}-${{ matrix.distro }}-py${{ matrix.python }}-${{ matrix.arch }}
+        path: /tmp/digests/*
+        if-no-files-found: error
+        retention-days: 1
 
     # amd64 only: fastjet has no arm64 wheels for the pinned coffea-0.7 stack.
     - name: Build and push coffea-0.7
@@ -375,3 +357,93 @@ jobs:
           BASE_IMAGE=${{ matrix.base }}
           python=${{ matrix.python }}
           releasev0=${{ env.releasev0 }}
+
+  # One job per calver image: joins its amd64 and arm64 digests into one
+  # multi-arch index under every tag. Per image rather than one job for all,
+  # so a variant that failed to build doesn't hold back the others.
+  merge-calver:
+    needs: [changes, matrix-build]
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.changes.outputs.build_dask == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.changes.outputs.merge_matrix) }}
+    name: merge ${{ matrix.flavour }}-${{ matrix.distro }}-py${{ matrix.python }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+    - name: Check out code
+      uses: actions/checkout@v4
+
+    - name: Download digests
+      uses: actions/download-artifact@v4
+      with:
+        path: /tmp/digests
+        pattern: digests-${{ matrix.flavour }}-${{ matrix.distro }}-py${{ matrix.python }}-*
+        merge-multiple: true
+
+    # Both architectures or nothing: publishing an amd64-only index under the
+    # usual tags would silently drop arm64 for everyone pulling them.
+    - name: Check both architectures were built
+      run: |
+        ls -1 /tmp/digests 2>/dev/null || true
+        n=$(ls -1 /tmp/digests 2>/dev/null | wc -l)
+        if [ "${n}" -ne 2 ]; then
+          echo "::error::expected 2 digests (amd64, arm64), found ${n}; not publishing"
+          exit 1
+        fi
+
+    - name: Login to DockerHub
+      uses: docker/login-action@v3
+      with:
+        username: ${{ secrets.DOCKERHUB_ACCOUNT }}
+        password: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
+
+    - name: Login to Harbor Hub
+      uses: docker/login-action@v3
+      with:
+        registry: hub.opensciencegrid.org
+        username: ${{ secrets.HARBOR_USER }}
+        password: ${{ secrets.HARBOR_PASSWORD }}
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+
+    - name: Generate Docker and OSG tags
+      id: tags
+      env:
+        image_dir: ${{ matrix.image_dir }}
+        python: ${{ matrix.python }}
+        distro: ${{ matrix.distro }}
+        flavour: ${{ matrix.flavour }}
+        legacy_flavour: ${{ matrix.legacy }}
+        releasev0: ${{ env.releasev0 }}
+        release: ${{ env.release }}
+        python_latest: ${{ env.python_latest }}
+        python_latestv0: ${{ env.python_latestv0 }}
+        stable: ${{ startsWith(github.ref, 'refs/tags') }}
+        ref_branch: ${{ github.ref }}
+        registry: docker.io
+        harbor_project: ${{ env.HARBOR_PROJECT }}
+        push_legacy_aliases: ${{ env.push_legacy_aliases }}
+      run: .github/scripts/image-tags.sh
+
+    - name: Create multi-arch tags
+      env:
+        repos: ${{ steps.tags.outputs.repos }}
+        suffixes: ${{ steps.tags.outputs.suffixes }}
+      run: |
+        cd /tmp/digests
+        for repo in ${repos//,/ }; do
+          args=()
+          for s in ${suffixes}; do args+=(-t "${repo}:${s}"); done
+          sources=()
+          for d in *; do sources+=("${repo}@sha256:${d}"); done
+          docker buildx imagetools create "${args[@]}" "${sources[@]}"
+        done
+
+    - name: Inspect
+      env:
+        tag: ${{ steps.tags.outputs.tag }}
+      run: docker buildx imagetools inspect "${tag}"
