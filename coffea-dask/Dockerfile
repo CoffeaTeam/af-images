@@ -59,6 +59,12 @@ RUN export G_SLICE=always-malloc \
        esac \
     && mamba install -y \
         python=${PYTHON_VERSION} \
+    # Bring mamba to its newest version before the env update. Otherwise the
+    # env update upgrades mamba while running, and post-link scripts and the
+    # yaml's pip packages fail on "/usr/local/bin/mamba (deleted)".
+    # (`mamba install mamba` keeps the installed version; `update` does not.)
+    && mamba update -y mamba \
+    && mamba --version \
     && if [ "$NODAK" = "1" ]; then \
          grep -qE '^[[:space:]]*-[[:space:]]*dask-awkward\b' /environment.yaml \
            || { echo "NODAK=1 but ${ENV_YAML} does not list dask-awkward"; exit 1; }; \
