@@ -178,6 +178,14 @@ jobs:
             }
           }
 
+    # The daemon's default "docker" buildx driver can't push by digest
+    # ("push-by-digest is currently not implemented for docker driver"), so
+    # build with a docker-container builder. "Build calver" loads its result
+    # into the daemon for the tests, and "Push calver by digest" reuses the
+    # same builder's cache, so the push rebuilds nothing.
+    - name: Set up docker-container builder
+      uses: docker/setup-buildx-action@v3
+
     - name: Login to DockerHub
       uses: docker/login-action@v1
       if: github.event_name == 'push'
