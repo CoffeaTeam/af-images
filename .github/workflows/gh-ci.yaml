@@ -44,7 +44,7 @@ jobs:
       uses: actions/checkout@v4
 
     # Skipped on tag pushes: a new tag's "before" SHA is often all-zeros
-    # (nothing to diff against), and we build everything on a tag anyway.
+    # (nothing to diff against), and a tag builds every CalVer image anyway.
     - name: Detect changed image directories
       id: filter
       if: ${{ !startsWith(github.ref, 'refs/tags/') }}
@@ -57,7 +57,7 @@ jobs:
             - 'coffea-dask/**'
 
     # Touching coffea-base shouldn't also rebuild every coffea-dask flavour
-    # and vice versa. Only tag pushes (releases) build both unconditionally
+    # and vice versa. Tag pushes (releases) build every CalVer image unconditionally
     # -- a PR/branch that happens to touch this workflow file too (as when
     # this scoping itself is being developed) still only builds the image
     # directory it actually changed, so iterating stays fast.
@@ -76,7 +76,10 @@ jobs:
         build_base=false
         build_dask=false
         if [ "${is_tag}" == "true" ]; then
-          build_base=true
+          # Release tags are for the coffea CalVer images. coffea-0.7 is pinned
+          # (releasev0) and rebuilt only when coffea-base/ changes; its builds
+          # hung until the 6 h limit on the 2026.12.0 tag and held back the
+          # merge jobs, which wait for the whole matrix.
           build_dask=true
         else
           [ "${base_changed}" == "true" ] && build_base=true
@@ -136,6 +139,9 @@ jobs:
   matrix-build:
     needs: changes
     if: ${{ needs.changes.outputs.build_base == 'true' || needs.changes.outputs.build_dask == 'true' }}
+    # Normal builds take 4-25 min; fail a hung one instead of holding the
+    # run (and the merge jobs) for GitHub's 6 h limit.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
